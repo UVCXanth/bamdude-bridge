@@ -198,6 +198,7 @@ fn save(app: &AppHandle, s: Settings) -> Result<(), String> {
 }
 
 pub fn start(app: &AppHandle) -> Result<(), String> {
+    windows_poller::prune_on_start(app);
     let _guard = lock()?;
     let s = config::load_with_identity(app).map_err(|e| e.to_string())?;
     reconcile(app, s)

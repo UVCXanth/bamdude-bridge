@@ -15,7 +15,7 @@ The printer driver supplies the paper, printable area and resolution. Thermal pr
 - **Media changed**. Refresh the list and check the Windows defaults. To keep a new format, choose **Pair again**. Approve the new ID in BamDude, move the printing profile and disable the old entry. Check outstanding jobs before removing a queue.
 - **Printer missing**. Check the queue and its driver in Windows. Other selected queues continue independently.
 - **Key refused** or **Device labels disabled**. Check the key and the server setting. A print-only station does not need permission to upload files.
-- **Sending the result again**. Keep Bridge running. It retries delivery of the result up to ten times within ten minutes, including after a restart. It does not resend the print job.
+- **Sending the result again**. Keep Bridge running. It retries delivery of the result up to ten times within ten minutes, including after a restart. It does not resend the print job. A final client error such as 404, 409 or 422 releases the queue immediately. Credential errors, 408 and 429 keep the retry window. Bridge removes its own unknown-outcome markers older than 28 days at startup.
 - **Outcome unknown**. Check the paper, the Windows spooler and the dispatch note before requesting a new copy. A driver accepting a page does not prove a label came out.
 
 Selecting a printer starts no test job. Once approved and running, it can receive any jobs already waiting for that queue.

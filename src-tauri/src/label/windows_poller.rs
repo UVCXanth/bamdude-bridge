@@ -138,6 +138,62 @@ fn refused(code: StatusCode) -> bool {
     matches!(code, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
 }
 
+fn permanent(code: StatusCode) -> bool {
+    code.is_client_error()
+        && !refused(code)
+        && !matches!(
+            code,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        )
+}
+
+async fn unknown(path: &Path, job: i64) -> io::Result<Pace> {
+    fs::rename(path, path.with_extension(format!("{job}.unknown"))).await?;
+    Ok(("unknown", UNREACHABLE_INTERVAL))
+}
+
+// Only our expired <server-slot digest>.<job>.unknown markers, never pending results.
+async fn prune(directory: &Path, at: SystemTime) -> io::Result<()> {
+    let mut files = fs::read_dir(directory).await?;
+    while let Some(file) = files.next_entry().await? {
+        let name = file.file_name();
+        let Some((digest, job)) = name
+            .to_str()
+            .and_then(|s| s.strip_suffix(".unknown"))
+            .and_then(|s| s.split_once('.'))
+        else {
+            continue;
+        };
+        if digest.len() != 64
+            || !digest.bytes().all(|c| c.is_ascii_hexdigit())
+            || job.parse::<u64>().is_err()
+        {
+            continue;
+        }
+        let Ok(meta) = file.metadata().await else {
+            continue;
+        };
+        if meta.is_file()
+            && meta
+                .modified()
+                .ok()
+                .and_then(|t| at.duration_since(t).ok())
+                .is_some_and(|age| age.as_secs() > 28 * 86400)
+        {
+            let _ = fs::remove_file(file.path()).await;
+        }
+    }
+    Ok(())
+}
+
+pub fn prune_on_start(app: &AppHandle) {
+    if let Ok(dir) = app.path().app_config_dir() {
+        tauri::async_runtime::spawn(async move {
+            let _ = prune(&dir.join("parcel-results"), SystemTime::now()).await;
+        });
+    }
+}
+
 async fn deliver(
     client: &Client,
     settings: &Settings,
@@ -148,12 +204,7 @@ async fn deliver(
     let at = now();
     if receipt.attempts >= TRIES || at >= receipt.expires {
         // Preserve the evidence without blocking unrelated jobs in this slot.
-        fs::rename(
-            path,
-            path.with_extension(format!("{}.unknown", receipt.job)),
-        )
-        .await?;
-        return Ok(("unknown", UNREACHABLE_INTERVAL));
+        return unknown(path, receipt.job).await;
     }
     if receipt.next > at {
         return Ok((
@@ -181,6 +232,9 @@ async fn deliver(
             } else {
                 ("unknown", cadence.max(UNREACHABLE_INTERVAL))
             });
+        }
+        if permanent(response.status()) {
+            return unknown(path, receipt.job).await;
         }
         if refused(response.status()) {
             state = "refused";
@@ -428,6 +482,83 @@ mod tests {
         settings.installation_id.pop();
         settings.server_url.push_str("other");
         assert_ne!(path, journal(root, &settings));
+    }
+
+    #[test]
+    fn retry_only_temporary_or_credentials_errors() {
+        for n in 400..=499 {
+            assert_eq!(
+                permanent(StatusCode::from_u16(n).unwrap()),
+                !matches!(n, 401 | 403 | 408 | 429)
+            );
+        }
+        assert!(!permanent(StatusCode::BAD_GATEWAY));
+    }
+
+    #[tokio::test]
+    async fn a_final_refusal_releases_the_queue_and_only_old_markers_expire() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let settings = Settings {
+            installation_id: "slot".into(),
+            server_url: format!("http://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut input = BufReader::new(&stream);
+            let mut size = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(input.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(s) = line.to_lowercase().strip_prefix("content-length:") {
+                    size = s.trim().parse().unwrap();
+                }
+            }
+            input.read_exact(&mut vec![0; size]).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        });
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).await.unwrap();
+        let path = journal(&dir, &settings);
+        let receipt = Receipt::new(42);
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        assert_eq!(
+            deliver(&client, &settings, &path, receipt, Duration::ZERO)
+                .await
+                .unwrap()
+                .0,
+            "unknown"
+        );
+        server.join().unwrap();
+        let marker = path.with_extension("42.unknown");
+        assert!(!path.exists());
+        Receipt::new(43).save(&path).await.unwrap();
+        let other = dir.join("unrelated.unknown");
+        fs::write(&other, b"").await.unwrap();
+        let at = SystemTime::now();
+        prune(&dir, at).await.unwrap();
+        assert!(marker.exists());
+        prune(&dir, at + Duration::from_secs(29 * 86400))
+            .await
+            .unwrap();
+        assert!(!marker.exists() && other.exists() && path.exists());
+        fs::remove_file(path).await.unwrap();
+        fs::remove_file(other).await.unwrap();
+        fs::remove_dir(dir).await.unwrap();
     }
 
     #[tokio::test]
